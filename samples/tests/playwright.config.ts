@@ -1,61 +1,56 @@
 import { defineConfig, devices } from '@playwright/test';
-import { pickTestPorts } from '../../scripts/ports';
 
 /**
  * Tests the sample apps end to end: each host app with its gateway, and the fragments it embeds.
  *
  * `pnpm test` builds the samples, and Playwright then starts the fragments once and every host next to each other.
- * The hosts get the fragments' endpoints, so they share these fragments instead of starting their own.
+ * The hosts share these fragments instead of starting their own, because their endpoint variables are set.
  *
- * The ports are defaults: a server whose port is taken, for example by the tests of another checkout, gets a free one.
+ * Every server listens on port 0, so the operating system gives each of them a free port, and any number of test runs
+ * can run at once. Playwright starts the servers one by one in the order below, waits until each has printed its URL,
+ * and stores the URL in an environment variable. The servers started later, this config in Playwright's workers, and
+ * globalSetup read the URLs from there.
  */
 
-// The fragments, and the variables that tell the hosts' gateways where they run
+// The fragments, and the variables that the hosts' gateways read the fragments' URLs from
 const fragments = [
-	{
-		name: 'pierced-react___react-router-fragment',
-		command: 'preview',
-		port: 3000,
-		endpointVariable: 'REACT_ROUTER_ENDPOINT',
-	},
-	{ name: 'pierced-react___qwik-v1-fragment', command: 'serve', port: 8123, endpointVariable: 'QWIK_V1_ENDPOINT' },
-	{ name: 'pierced-react___qwik-v2-fragment', command: 'serve', port: 8124, endpointVariable: 'QWIK_V2_ENDPOINT' },
+	{ filter: 'pierced-react___react-router-fragment', command: 'preview', urlVariable: 'REACT_ROUTER_ENDPOINT' },
+	{ filter: 'pierced-react___qwik-v1-fragment', command: 'serve', urlVariable: 'QWIK_V1_ENDPOINT' },
+	{ filter: 'pierced-react___qwik-v2-fragment', command: 'serve', urlVariable: 'QWIK_V2_ENDPOINT' },
 ];
 
-// The host apps, and the spec file that tests each kind of host. The Node.js servers read their port from PORT.
+// The host apps, and the spec file that tests each kind of host
 const hosts = [
 	{
 		name: 'pierced-react-dev',
 		spec: 'pierced-react',
-		port: 5173,
-		command: (port: number) => `pnpm -C ../pierced-react exec vite dev --strictPort --port ${port}`,
+		urlVariable: 'PIERCED_REACT_DEV_URL',
+		command: 'pnpm -C ../pierced-react exec vite dev --port 0',
 	},
 	{
 		name: 'pierced-react-preview',
 		spec: 'pierced-react',
-		port: 4173,
-		command: (port: number) => `pnpm -C ../pierced-react exec vite preview --strictPort --port ${port}`,
+		urlVariable: 'PIERCED_REACT_PREVIEW_URL',
+		command: 'pnpm -C ../pierced-react exec vite preview --port 0',
 	},
 	{
 		name: 'express',
 		spec: 'node-servers',
-		port: 3005,
-		command: () => 'pnpm -C ../node-servers exec tsx app/server/src/express.ts',
+		urlVariable: 'EXPRESS_URL',
+		command: 'pnpm -C ../node-servers exec tsx app/server/src/express.ts',
 	},
 	{
 		name: 'connect',
 		spec: 'node-servers',
-		port: 3006,
-		command: () => 'pnpm -C ../node-servers exec tsx app/server/src/connect.ts',
+		urlVariable: 'CONNECT_URL',
+		command: 'pnpm -C ../node-servers exec tsx app/server/src/connect.ts',
 	},
 ];
 
-const ports = await pickTestPorts(
-	Object.fromEntries([...fragments, ...hosts].map((server) => [server.name, server.port])),
-);
-const url = (server: { name: string }) => `http://localhost:${ports[server.name]}`;
-
-const endpoints = Object.fromEntries(fragments.map((fragment) => [fragment.endpointVariable, url(fragment)]));
+// Matches the line in which Vite, wrangler or a Node.js host prints its URL, and stores the URL in the variable
+const waitForUrl = (variable: string) => ({
+	stdout: new RegExp(`(?:Local:|Ready on|running at)\\s+(?<${variable}>http://localhost:\\d+)\\s*[/\\n]`),
+});
 
 const browsers = [
 	{ name: 'chromium', use: devices['Desktop Chrome'] },
@@ -88,25 +83,24 @@ export default defineConfig({
 		browsers.map((browser) => ({
 			name: `${host.name}:${browser.name}`,
 			testMatch: `${host.spec}.spec.ts`,
-			use: { ...browser.use, baseURL: url(host) },
+			use: { ...browser.use, baseURL: process.env[host.urlVariable] },
 		})),
 	),
 
+	globalSetup: './global-setup.ts',
+
 	webServer: [
 		...fragments.map((fragment) => ({
-			name: fragment.name,
-			command: `pnpm --filter ${fragment.name} ${fragment.command}`,
-			url: url(fragment),
-			env: { PORT: String(ports[fragment.name]) },
-			reuseExistingServer: false,
+			name: fragment.filter,
+			command: `pnpm --filter ${fragment.filter} ${fragment.command}`,
+			wait: waitForUrl(fragment.urlVariable),
 			timeout: 60_000,
 		})),
 		...hosts.map((host) => ({
 			name: host.name,
-			command: host.command(ports[host.name]),
-			url: url(host),
-			env: { ...endpoints, PORT: String(ports[host.name]) },
-			reuseExistingServer: false,
+			command: host.command,
+			wait: waitForUrl(host.urlVariable),
+			env: { PORT: '0' },
 			timeout: 60_000,
 		})),
 	],
