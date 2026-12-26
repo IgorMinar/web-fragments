@@ -223,6 +223,7 @@ export function getWebMiddleware(
 					return piercedResponse;
 				})
 				.then(stripDoctype)
+				.then((response) => endBeforeAmbiguousHtml(response, matchedFragment.fragmentId, pathname))
 				.then(prefixHtmlHeadBody)
 				.then(neutralizeScriptAndLinkTags)
 				.then((fragmentResponse) =>
@@ -298,7 +299,9 @@ export function getWebMiddleware(
 				);
 			}
 
-			return rewriteHtml ? prefixHtmlHeadBody(fragmentSoftNavResponse) : fragmentSoftNavResponse;
+			return rewriteHtml
+				? prefixHtmlHeadBody(endBeforeAmbiguousHtml(fragmentSoftNavResponse, matchedFragment.fragmentId, pathname))
+				: fragmentSoftNavResponse;
 		}
 
 		/**
@@ -968,6 +971,122 @@ export function stripDoctype(fragmentResponse: Response): Response {
 		)
 		.pipeThrough(new TextEncoderStream());
 	return new Response(rewrittenBody, fragmentResponse);
+}
+
+// The elements whose content the html parser reads as text. Only their start tags can be ambiguous.
+const TEXT_CONTENT_START_TAG = /(?=<(?:title|textarea|style|script|xmp|iframe|noembed|noframes|noscript|plaintext)\b)/i;
+
+/**
+ * Ends the html of a fragment before the first tag that HTMLRewriter refuses to rewrite, so that the app shell after the
+ * fragment still reaches the browser.
+ *
+ * HTMLRewriter doesn't build a DOM, so in a few places, such as `<select><title>`, it can't tell whether a browser reads
+ * what follows as text or as html. It fails there, because it could miss a script, for example. The page has already
+ * started by then, so the gateway can't replace it with an error.
+ *
+ * The fragment ends right before a tag, never inside of one. The </template> that the gateway writes after a fragment
+ * closes all elements that are still open, except for templates of the fragment, which are closed here.
+ *
+ * A failure of the response itself, such as a lost connection, can happen anywhere, also inside of an attribute that
+ * would swallow the app shell. It still fails the result.
+ *
+ * @param fragmentResponse the response to check
+ * @param fragmentId the fragment to name in the error that is logged if the html is cut
+ * @param pathname the path to name in that error
+ */
+function endBeforeAmbiguousHtml(fragmentResponse: Response, fragmentId: string, pathname: string): Response {
+	if (!fragmentResponse.body) return fragmentResponse;
+
+	let sourceFailed = false;
+	const source = (fragmentResponse.body as ReadableStream<Uint8Array>).getReader();
+	const pieces: Uint8Array[] = [];
+	// Only used to find tags: with this encoding a character is always one byte, so an index in the text is also the index
+	// in the bytes. The bytes themselves pass through unchanged, whatever their encoding.
+	const decoder = new TextDecoder('latin1');
+	// html is only ambiguous after one of these tags, so a fragment without them isn't split, which would take time
+	let canBeAmbiguous = false;
+	// the start of a tag whose name may continue in the next chunk
+	let partialTag = new Uint8Array();
+	// When HTMLRewriter fails, it has passed on what it got in earlier chunks, but not all of its last chunk. So that the
+	// result ends right before the ambiguous tag, each tag that can be ambiguous starts a new chunk.
+	const splitSource = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				while (!pieces.length) {
+					const { done, value } = await source.read().catch((error) => {
+						sourceFailed = true;
+						throw error;
+					});
+					if (done) {
+						if (partialTag.length) controller.enqueue(partialTag);
+						return controller.close();
+					}
+					let bytes = value;
+					if (partialTag.length) {
+						bytes = new Uint8Array(partialTag.length + value.length);
+						bytes.set(partialTag);
+						bytes.set(value, partialTag.length);
+					}
+					const text = decoder.decode(bytes);
+					const end = text.length - (/<[a-z]*$/i.exec(text)?.[0].length ?? 0);
+					partialTag = bytes.slice(end);
+					const html = text.slice(0, end);
+					canBeAmbiguous ||= /<(?:select|frameset)\b/i.test(html);
+					let start = 0;
+					for (const { length } of canBeAmbiguous ? html.split(TEXT_CONTENT_START_TAG) : [html]) {
+						if (length) pieces.push(bytes.subarray(start, start + length));
+						start += length;
+					}
+				}
+				controller.enqueue(pieces.shift()!);
+			},
+			cancel: (reason) => source.cancel(reason),
+		},
+		{ highWaterMark: 0 },
+	);
+
+	let openTemplates = 0;
+	const checked = new HTMLRewriter()
+		.on('template', {
+			element(element: any) {
+				openTemplates++;
+				element.onEndTag(() => {
+					openTemplates--;
+				});
+			},
+		})
+		.transform(new Response(splitSource, fragmentResponse));
+
+	const reader = checked.body!.getReader();
+	let cancelled = false;
+	const body = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				let result;
+				try {
+					result = await reader.read();
+				} catch (error) {
+					if (sourceFailed || cancelled) throw error;
+					console.error(
+						`WF Gateway: the html of fragment "${fragmentId}" for ${pathname} is cut off, because HTMLRewriter can't ` +
+							'tell how a browser reads the tag that the error names, and what follows it. Move or remove that tag',
+						error,
+					);
+					if (openTemplates) controller.enqueue(new TextEncoder().encode('</template>'.repeat(openTemplates)));
+					return controller.close();
+				}
+				if (cancelled) return;
+				if (result.done) controller.close();
+				else controller.enqueue(result.value);
+			},
+			cancel(reason) {
+				cancelled = true;
+				return reader.cancel(reason);
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return new Response(body, checked);
 }
 
 /**
